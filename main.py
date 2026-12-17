@@ -1,121 +1,539 @@
-# Futoshiki Blitz baseline solver (v0): bitmask domains + queue propagation + MRV backtracking.
+# Futoshiki Blitz solver (v1):
+# - Packed state list [dom | row_fixed | col_fixed] for single-slice copy + zero-copy last branch
+# - Split singleton / inequality-bound work queues with O(1) END_BITS bound-change filter
+# - Dirty-unit bitwise hidden-single & coverage-contradiction scan with unrolled N=7/8 unpacking
+# - Dedicated zero-inequality fast path for pure Latin-square puzzles
+# - Zero heavy stdlib imports (os, sys only) for minimal cold-start CPU overhead
 import os
 import sys
 
-PC = tuple(bin(i).count("1") for i in range(256))
+PC = tuple(i.bit_count() for i in range(256))
 TRIM_LT = tuple(((1 << (i.bit_length() - 1)) - 1) if i else 0 for i in range(256))
 TRIM_GT = tuple((255 ^ ((i & -i) | ((i & -i) - 1))) if i else 0 for i in range(256))
+END_BITS = tuple(((i & -i) | (1 << (i.bit_length() - 1))) if i else 0 for i in range(256))
 BITS = tuple(tuple(1 << b for b in range(8) if i & (1 << b)) for i in range(256))
+LSB_IDX = tuple((i & -i).bit_length() - 1 if i else 0 for i in range(256))
 BIT_STR = {1 << b: str(b + 1) for b in range(8)}
 
+_GEOM_CACHE = {}
 
-def solve_puzzle(n, grid_vals, ineqs):
+
+def _get_geom(n):
+    g = _GEOM_CACHE.get(n)
+    if g is not None:
+        return g
     nn = n * n
-    full = (1 << n) - 1
-    dom = [full] * nn
+    row_slices = tuple((r * n, r * n + n) for r in range(n))
+    peers = tuple(
+        tuple(
+            [r * n + cc for cc in range(n) if cc != c]
+            + [rr * n + c for rr in range(n) if rr != r]
+        )
+        for r in range(n)
+        for c in range(n)
+    )
+    row_of = tuple(i // n for i in range(nn))
+    col_of = tuple(i % n for i in range(nn))
+    row_bit = tuple(1 << (i // n) for i in range(nn))
+    col_bit = tuple(1 << (i % n) for i in range(nn))
+    g = (nn, (1 << n) - 1, row_slices, peers, row_of, col_of, row_bit, col_bit)
+    _GEOM_CACHE[n] = g
+    return g
 
-    less_to = [[] for _ in range(nn)]
-    greater_to = [[] for _ in range(nn)]
-    for r1, c1, r2, c2 in ineqs:
-        a = r1 * n + c1
-        b = r2 * n + c2
-        less_to[a].append(b)
-        greater_to[b].append(a)
 
-    peers = []
-    for r in range(n):
-        row_base = r * n
-        for c in range(n):
-            idx = row_base + c
-            p = [row_base + cc for cc in range(n) if cc != c]
-            p.extend(rr * n + c for rr in range(n) if rr != r)
-            peers.append(tuple(p))
+def solve_puzzle(n, vals, ineqs):
+    nn, full, row_slices, peers, row_of, col_of, row_bit, col_bit = _get_geom(n)
+    rf_off = nn
+    cf_off = nn + n
+    dom = [full] * nn + [0] * (2 * n)
 
-    lt_t = tuple(tuple(x) for x in less_to)
-    gt_t = tuple(tuple(x) for x in greater_to)
-    trim_lt = TRIM_LT
-    trim_gt = TRIM_GT
+    tl = TRIM_LT
+    tg = TRIM_GT
+    eb = END_BITS
     pc = PC
     bits_tbl = BITS
+    lsb = LSB_IDX
 
-    def propagate(d, queue):
-        q_pop = queue.pop
-        q_app = queue.append
-        while queue:
-            u = q_pop()
-            m = d[u]
-            if not m:
-                return False
-            if (m & (m - 1)) == 0:
-                not_m = ~m
-                for p in peers[u]:
-                    pm = d[p]
-                    if pm & m:
-                        nm = pm & not_m
-                        if not nm:
+    if ineqs:
+        lt = [None] * nn
+        gt = [None] * nn
+        has_iq = [False] * nn
+        for r1, c1, r2, c2 in ineqs:
+            a = r1 * n + c1
+            b = r2 * n + c2
+            la = lt[a]
+            if la is None:
+                lt[a] = [b]
+            else:
+                la.append(b)
+            gb = gt[b]
+            if gb is None:
+                gt[b] = [a]
+            else:
+                gb.append(a)
+            has_iq[a] = True
+            has_iq[b] = True
+
+        def prop(d, sq, iq, dr, dc):
+            s_pop = sq.pop
+            s_app = sq.append
+            i_pop = iq.pop
+            i_app = iq.append
+            while True:
+                while sq or iq:
+                    while sq:
+                        u = s_pop()
+                        m = d[u]
+                        if not m:
                             return False
-                        d[p] = nm
-                        q_app(p)
-            t_gt = trim_gt[m]
-            for b in lt_t[u]:
-                bm = d[b]
-                nm = bm & t_gt
-                if nm != bm:
-                    if not nm:
+                        d[rf_off + row_of[u]] |= m
+                        d[cf_off + col_of[u]] |= m
+                        nm_m = ~m
+                        for p in peers[u]:
+                            pm = d[p]
+                            if pm & m:
+                                nm = pm & nm_m
+                                if not nm:
+                                    return False
+                                d[p] = nm
+                                dr |= row_bit[p]
+                                dc |= col_bit[p]
+                                if not (nm & (nm - 1)):
+                                    s_app(p)
+                                elif has_iq[p] and (m & eb[pm]):
+                                    i_app(p)
+                        lu = lt[u]
+                        if lu is not None:
+                            x = tg[m]
+                            for b in lu:
+                                bm = d[b]
+                                nm = bm & x
+                                if nm != bm:
+                                    if not nm:
+                                        return False
+                                    d[b] = nm
+                                    dr |= row_bit[b]
+                                    dc |= col_bit[b]
+                                    if not (nm & (nm - 1)):
+                                        s_app(b)
+                                    else:
+                                        i_app(b)
+                        gu = gt[u]
+                        if gu is not None:
+                            x = tl[m]
+                            for a in gu:
+                                am = d[a]
+                                nm = am & x
+                                if nm != am:
+                                    if not nm:
+                                        return False
+                                    d[a] = nm
+                                    dr |= row_bit[a]
+                                    dc |= col_bit[a]
+                                    if not (nm & (nm - 1)):
+                                        s_app(a)
+                                    else:
+                                        i_app(a)
+                    while iq:
+                        u = i_pop()
+                        m = d[u]
+                        if not (m & (m - 1)):
+                            continue
+                        lu = lt[u]
+                        if lu is not None:
+                            x = tg[m]
+                            for b in lu:
+                                bm = d[b]
+                                nm = bm & x
+                                if nm != bm:
+                                    if not nm:
+                                        return False
+                                    d[b] = nm
+                                    dr |= row_bit[b]
+                                    dc |= col_bit[b]
+                                    if not (nm & (nm - 1)):
+                                        s_app(b)
+                                    else:
+                                        i_app(b)
+                        gu = gt[u]
+                        if gu is not None:
+                            x = tl[m]
+                            for a in gu:
+                                am = d[a]
+                                nm = am & x
+                                if nm != am:
+                                    if not nm:
+                                        return False
+                                    d[a] = nm
+                                    dr |= row_bit[a]
+                                    dc |= col_bit[a]
+                                    if not (nm & (nm - 1)):
+                                        s_app(a)
+                                    else:
+                                        i_app(a)
+
+                while dr:
+                    rb = dr & -dr
+                    dr ^= rb
+                    r = lsb[rb]
+                    fixed = d[rf_off + r]
+                    if fixed == full:
+                        continue
+                    s0, s1 = row_slices[r]
+                    if n == 8:
+                        a0, a1, a2, a3, a4, a5, a6, a7 = d[s0:s1]
+                        o1 = a0 | a1
+                        t1 = a0 & a1
+                        t2 = (o1 & a2) | t1
+                        o2 = o1 | a2
+                        t3 = (o2 & a3) | t2
+                        o3 = o2 | a3
+                        t4 = (o3 & a4) | t3
+                        o4 = o3 | a4
+                        t5 = (o4 & a5) | t4
+                        o5 = o4 | a5
+                        t6 = (o5 & a6) | t5
+                        o6 = o5 | a6
+                        twice = (o6 & a7) | t6
+                        once = o6 | a7
+                    elif n == 7:
+                        a0, a1, a2, a3, a4, a5, a6 = d[s0:s1]
+                        o1 = a0 | a1
+                        t1 = a0 & a1
+                        t2 = (o1 & a2) | t1
+                        o2 = o1 | a2
+                        t3 = (o2 & a3) | t2
+                        o3 = o2 | a3
+                        t4 = (o3 & a4) | t3
+                        o4 = o3 | a4
+                        t5 = (o4 & a5) | t4
+                        o5 = o4 | a5
+                        twice = (o5 & a6) | t5
+                        once = o5 | a6
+                    else:
+                        once = 0
+                        twice = 0
+                        for m in d[s0:s1]:
+                            twice |= once & m
+                            once |= m
+                    if once != full:
                         return False
-                    d[b] = nm
-                    q_app(b)
-            t_lt = trim_lt[m]
-            for a in gt_t[u]:
-                am = d[a]
-                nm = am & t_lt
-                if nm != am:
-                    if not nm:
+                    hs = (once & ~twice) & ~fixed
+                    if hs:
+                        for idx in range(s0, s1):
+                            hit = d[idx] & hs
+                            if hit:
+                                if hit & (hit - 1):
+                                    return False
+                                d[idx] = hit
+                                s_app(idx)
+                                dc |= col_bit[idx]
+                                hs ^= hit
+                                if not hs:
+                                    break
+                if sq or iq:
+                    continue
+
+                while dc:
+                    cb = dc & -dc
+                    dc ^= cb
+                    c = lsb[cb]
+                    fixed = d[cf_off + c]
+                    if fixed == full:
+                        continue
+                    if n == 8:
+                        a0, a1, a2, a3, a4, a5, a6, a7 = d[c:nn:8]
+                        o1 = a0 | a1
+                        t1 = a0 & a1
+                        t2 = (o1 & a2) | t1
+                        o2 = o1 | a2
+                        t3 = (o2 & a3) | t2
+                        o3 = o2 | a3
+                        t4 = (o3 & a4) | t3
+                        o4 = o3 | a4
+                        t5 = (o4 & a5) | t4
+                        o5 = o4 | a5
+                        t6 = (o5 & a6) | t5
+                        o6 = o5 | a6
+                        twice = (o6 & a7) | t6
+                        once = o6 | a7
+                    elif n == 7:
+                        a0, a1, a2, a3, a4, a5, a6 = d[c:nn:7]
+                        o1 = a0 | a1
+                        t1 = a0 & a1
+                        t2 = (o1 & a2) | t1
+                        o2 = o1 | a2
+                        t3 = (o2 & a3) | t2
+                        o3 = o2 | a3
+                        t4 = (o3 & a4) | t3
+                        o4 = o3 | a4
+                        t5 = (o4 & a5) | t4
+                        o5 = o4 | a5
+                        twice = (o5 & a6) | t5
+                        once = o5 | a6
+                    else:
+                        once = 0
+                        twice = 0
+                        for m in d[c:nn:n]:
+                            twice |= once & m
+                            once |= m
+                    if once != full:
                         return False
-                    d[a] = nm
-                    q_app(a)
-        return True
+                    hs = (once & ~twice) & ~fixed
+                    if hs:
+                        for idx in range(c, nn, n):
+                            hit = d[idx] & hs
+                            if hit:
+                                if hit & (hit - 1):
+                                    return False
+                                d[idx] = hit
+                                s_app(idx)
+                                dr |= row_bit[idx]
+                                hs ^= hit
+                                if not hs:
+                                    break
+                if not sq and not iq:
+                    return True
 
-    init_q = []
-    for idx, v in enumerate(grid_vals):
-        if v:
-            dom[idx] = 1 << (v - 1)
-            init_q.append(idx)
-    for r1, c1, r2, c2 in ineqs:
-        init_q.append(r1 * n + c1)
-        init_q.append(r2 * n + c2)
+        sq = []
+        iq = []
+        for i, v in enumerate(vals):
+            if v:
+                dom[i] = 1 << (v - 1)
+                sq.append(i)
+            elif has_iq[i]:
+                iq.append(i)
+        prop(dom, sq, iq, full, full)
 
-    propagate(dom, init_q)
+        def dfs(d):
+            bi = -1
+            bc = 9
+            for r in range(n):
+                if d[rf_off + r] == full:
+                    continue
+                s0, s1 = row_slices[r]
+                for i in range(s0, s1):
+                    c = pc[d[i]]
+                    if c > 1 and c < bc:
+                        bc = c
+                        bi = i
+                        if c == 2:
+                            break
+                if bc == 2:
+                    break
+            if bi == -1:
+                return d
+            rb = row_bit[bi]
+            cb = col_bit[bi]
+            cand = bits_tbl[d[bi]]
+            last = len(cand) - 1
+            for k in range(last):
+                nd = d[:]
+                nd[bi] = cand[k]
+                if prop(nd, [bi], [], rb, cb):
+                    res = dfs(nd)
+                    if res is not None:
+                        return res
+            # Zero-copy last branch (mutates d directly)
+            d[bi] = cand[last]
+            if prop(d, [bi], [], rb, cb):
+                return dfs(d)
+            return None
 
-    def search(d):
-        best_idx = -1
-        best_cnt = 9
-        for i in range(nn):
-            c = pc[d[i]]
-            if c > 1:
-                if c < best_cnt:
-                    best_cnt = c
-                    best_idx = i
-                    if c == 2:
-                        break
-        if best_idx == -1:
-            return d
-        m = d[best_idx]
-        for bit in bits_tbl[m]:
-            nd = d[:]
-            nd[best_idx] = bit
-            if propagate(nd, [best_idx]):
-                res = search(nd)
-                if res is not None:
-                    return res
-        return None
+        sol = dfs(dom)
+    else:
+        def prop0(d, sq, dr, dc):
+            s_pop = sq.pop
+            s_app = sq.append
+            while True:
+                while sq:
+                    u = s_pop()
+                    m = d[u]
+                    if not m:
+                        return False
+                    d[rf_off + row_of[u]] |= m
+                    d[cf_off + col_of[u]] |= m
+                    nm_m = ~m
+                    for p in peers[u]:
+                        pm = d[p]
+                        if pm & m:
+                            nm = pm & nm_m
+                            if not nm:
+                                return False
+                            d[p] = nm
+                            dr |= row_bit[p]
+                            dc |= col_bit[p]
+                            if not (nm & (nm - 1)):
+                                s_app(p)
+                while dr:
+                    rb = dr & -dr
+                    dr ^= rb
+                    r = lsb[rb]
+                    fixed = d[rf_off + r]
+                    if fixed == full:
+                        continue
+                    s0, s1 = row_slices[r]
+                    if n == 8:
+                        a0, a1, a2, a3, a4, a5, a6, a7 = d[s0:s1]
+                        o1 = a0 | a1
+                        t1 = a0 & a1
+                        t2 = (o1 & a2) | t1
+                        o2 = o1 | a2
+                        t3 = (o2 & a3) | t2
+                        o3 = o2 | a3
+                        t4 = (o3 & a4) | t3
+                        o4 = o3 | a4
+                        t5 = (o4 & a5) | t4
+                        o5 = o4 | a5
+                        t6 = (o5 & a6) | t5
+                        o6 = o5 | a6
+                        twice = (o6 & a7) | t6
+                        once = o6 | a7
+                    elif n == 7:
+                        a0, a1, a2, a3, a4, a5, a6 = d[s0:s1]
+                        o1 = a0 | a1
+                        t1 = a0 & a1
+                        t2 = (o1 & a2) | t1
+                        o2 = o1 | a2
+                        t3 = (o2 & a3) | t2
+                        o3 = o2 | a3
+                        t4 = (o3 & a4) | t3
+                        o4 = o3 | a4
+                        t5 = (o4 & a5) | t4
+                        o5 = o4 | a5
+                        twice = (o5 & a6) | t5
+                        once = o5 | a6
+                    else:
+                        once = 0
+                        twice = 0
+                        for m in d[s0:s1]:
+                            twice |= once & m
+                            once |= m
+                    if once != full:
+                        return False
+                    hs = (once & ~twice) & ~fixed
+                    if hs:
+                        for idx in range(s0, s1):
+                            hit = d[idx] & hs
+                            if hit:
+                                if hit & (hit - 1):
+                                    return False
+                                d[idx] = hit
+                                s_app(idx)
+                                dc |= col_bit[idx]
+                                hs ^= hit
+                                if not hs:
+                                    break
+                if sq:
+                    continue
+                while dc:
+                    cb = dc & -dc
+                    dc ^= cb
+                    c = lsb[cb]
+                    fixed = d[cf_off + c]
+                    if fixed == full:
+                        continue
+                    if n == 8:
+                        a0, a1, a2, a3, a4, a5, a6, a7 = d[c:nn:8]
+                        o1 = a0 | a1
+                        t1 = a0 & a1
+                        t2 = (o1 & a2) | t1
+                        o2 = o1 | a2
+                        t3 = (o2 & a3) | t2
+                        o3 = o2 | a3
+                        t4 = (o3 & a4) | t3
+                        o4 = o3 | a4
+                        t5 = (o4 & a5) | t4
+                        o5 = o4 | a5
+                        t6 = (o5 & a6) | t5
+                        o6 = o5 | a6
+                        twice = (o6 & a7) | t6
+                        once = o6 | a7
+                    elif n == 7:
+                        a0, a1, a2, a3, a4, a5, a6 = d[c:nn:7]
+                        o1 = a0 | a1
+                        t1 = a0 & a1
+                        t2 = (o1 & a2) | t1
+                        o2 = o1 | a2
+                        t3 = (o2 & a3) | t2
+                        o3 = o2 | a3
+                        t4 = (o3 & a4) | t3
+                        o4 = o3 | a4
+                        t5 = (o4 & a5) | t4
+                        o5 = o4 | a5
+                        twice = (o5 & a6) | t5
+                        once = o5 | a6
+                    else:
+                        once = 0
+                        twice = 0
+                        for m in d[c:nn:n]:
+                            twice |= once & m
+                            once |= m
+                    if once != full:
+                        return False
+                    hs = (once & ~twice) & ~fixed
+                    if hs:
+                        for idx in range(c, nn, n):
+                            hit = d[idx] & hs
+                            if hit:
+                                if hit & (hit - 1):
+                                    return False
+                                d[idx] = hit
+                                s_app(idx)
+                                dr |= row_bit[idx]
+                                hs ^= hit
+                                if not hs:
+                                    break
+                if not sq:
+                    return True
 
-    sol = search(dom)
-    out_lines = []
-    for r in range(n):
-        base = r * n
-        out_lines.append(" ".join(BIT_STR[sol[base + c]] for c in range(n)))
-    return "\n".join(out_lines)
+        sq = []
+        for i, v in enumerate(vals):
+            if v:
+                dom[i] = 1 << (v - 1)
+                sq.append(i)
+        prop0(dom, sq, full, full)
+
+        def dfs0(d):
+            bi = -1
+            bc = 9
+            for r in range(n):
+                if d[rf_off + r] == full:
+                    continue
+                s0, s1 = row_slices[r]
+                for i in range(s0, s1):
+                    c = pc[d[i]]
+                    if c > 1 and c < bc:
+                        bc = c
+                        bi = i
+                        if c == 2:
+                            break
+                if bc == 2:
+                    break
+            if bi == -1:
+                return d
+            rb = row_bit[bi]
+            cb = col_bit[bi]
+            cand = bits_tbl[d[bi]]
+            last = len(cand) - 1
+            for k in range(last):
+                nd = d[:]
+                nd[bi] = cand[k]
+                if prop0(nd, [bi], rb, cb):
+                    res = dfs0(nd)
+                    if res is not None:
+                        return res
+            d[bi] = cand[last]
+            if prop0(d, [bi], rb, cb):
+                return dfs0(d)
+            return None
+
+        sol = dfs0(dom)
+
+    bstr = BIT_STR
+    return "\n".join(
+        " ".join(bstr[sol[r * n + c]] for c in range(n)) for r in range(n)
+    )
 
 
 def solve_text(text):
